@@ -1237,12 +1237,13 @@ def no_usable_coverage_reason(df):
     writes the sequence its full (degenerate) output set, breseq included, says
     so on stdout, and carries on with the rest.
 
-    WHAT IS DELIBERATELY NOT HERE: "every window is censored as redundant". An
-    all-repeat replicon has real coverage and deserves real copy-number calls,
-    and otr_fit() and run_HMM() already cope by widening the mask rather than
-    failing. The only stage that could not survive it was fit_gc_bias(), which
-    now declines to an identity curve -- so that case stays a normal analysis
-    with one fit skipped, not a degenerate sequence.
+    WHAT IS DELIBERATELY NOT HERE: "every window is censored as redundant". Such a
+    sequence still runs the whole pipeline -- otr_fit() widens its mask rather
+    than failing, and fit_gc_bias() declines to an identity curve -- because its
+    coverage is real and its plots and tables are still worth writing. What it
+    does NOT get is a copy-number call: not one of its windows measures its own
+    copy number, so run_HMM_group() emits it as no call (_hmm_emit_no_information)
+    rather than decoding it.
     """
     if len(df) == 0:
         return "the coverage table has no position rows"
@@ -6046,6 +6047,47 @@ def _hmm_emit_no_coverage(prep, saveloc, polymorphism, write):
     return new_exp
 
 
+def _hmm_emit_no_information(prep, saveloc, polymorphism, write):
+    """NO WINDOW TO CALL FROM. The sequence has coverage, but every window overlaps
+    repeat coverage (`is_redundant`), so not one window measures THIS locus's copy
+    number: its depth is the sum over every copy the reads match. Called CN 0 it
+    became a deletion of a sequence the reads plainly cover; called against its own
+    depth it became CN 1 for no reason the data gives. Neither is evidence.
+
+    Fructilactobacillus YLN 2507 JCAOJA010000003, a 38,445-bp plasmid present both
+    integrated into the chromosome and free: every one of its 384 windows had
+    pct_redundant 1.0 at 7.2x the chromosome's corrected coverage. In the run with
+    its chromosome it came out as one CN-0 segment -- its offsets carried the pooled
+    normalisation (~6.9) while the anchor that should have rescaled them is the
+    median over clean windows, of which it had none, so mu * offset sat ~7x above
+    every count -- and on its own as CN 1.
+
+    So it is not called: an empty break-points file (header only, as for a sequence
+    with no coverage, so breseq writes no CN item) and an EMPTY prob_copy_number in
+    the CNV table, which breseq reads as "no call" and the plots skip. Per member,
+    like _hmm_emit_no_coverage: it must not enter its group's shared fit, which it
+    would only distort, and it carries no evidence about its siblings' baseline.
+    """
+    new_exp = prep["new_exp"].reset_index(drop=True)
+    samplename = prep["samplename"]
+    new_exp["prob_copy_number"] = np.full(len(new_exp), np.nan, dtype=float)
+    if write:
+        empty_breaks = pd.DataFrame(
+            {"Startpos": pd.Series(dtype=int),
+             "State": pd.Series(dtype=float if polymorphism else int),
+             "Segment_Size": pd.Series(dtype=int)}
+        )
+        empty_breaks.to_csv(
+            os.path.join(saveloc, f"{samplename}_break_pts.csv"), index=False
+        )
+        new_exp.to_csv(
+            os.path.join(saveloc, f"{samplename}_CNV.csv"), index=False
+        )
+        print(f"{samplename}: no window free of repeat coverage; "
+              "no copy-number call. .csv files saved.")
+    return new_exp
+
+
 def _hmm_emit(prep, copy_numbers, saveloc, polymorphism, write):
     """Write one member's break points and CNV table, and broadcast its calls."""
     new_exp = prep["new_exp"]
@@ -6288,6 +6330,14 @@ def run_HMM_group(frames, output,
     live = [gid for gid in members
             if len(preps[gid]["new_exp"])
             and preps[gid]["counts_all"].max(initial=0.0) > 0]
+    # A member with coverage but not one window free of repeat coverage has no
+    # window that measures its own copy number, so it is not called at all -- see
+    # _hmm_emit_no_information. Taken out of `live` before anything is pooled:
+    # left in, its windows would join the group's observation sequence while
+    # contributing nothing to the fit, and on its own the offsets anchor (a median
+    # over clean windows) is NaN.
+    uninformed = [gid for gid in live if not preps[gid]["not_redundant"].any()]
+    live = [gid for gid in live if gid not in uninformed]
 
     med = group_read_count_scale(preps[gid]["new_exp"] for gid in members)
     rc_cap = int(max(1.0, max_copy_number) * med)
@@ -6306,7 +6356,10 @@ def run_HMM_group(frames, output,
 
     out = {}
     for gid in members:
-        if gid not in live:
+        if gid in uninformed:
+            out[gid] = _hmm_emit_no_information(
+                preps[gid], saveloc, polymorphism, write)
+        elif gid not in live:
             out[gid] = _hmm_emit_no_coverage(
                 preps[gid], saveloc, polymorphism, write)
     if not live:

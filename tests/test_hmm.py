@@ -896,6 +896,70 @@ class TestNothingToCall:
         assert p == pytest.approx(0.5)
 
 
+class TestNoInformativeWindow:
+    """A sequence whose every window overlaps repeat coverage is not called.
+
+    Not one of its windows measures its own copy number -- its depth is the sum
+    over every copy its reads match -- so it gets no segments and an empty
+    prob_copy_number, never a number. Before: Fructilactobacillus YLN 2507's
+    plasmid JCAOJA010000003, all 384 windows pct_redundant 1.0 at 7.2x the
+    chromosome's coverage, came out as one CN-0 segment in the run with its
+    chromosome (its bias offsets carried the pooled ~6.9 normalisation and the
+    anchor meant to rescale them is a median over clean windows, so NaN) and as
+    CN 1 on its own. See _hmm_emit_no_information.
+    """
+
+    def _frame(self, gid, n=200, depth=100.0, offset=1.0, redundant=False, seed=0):
+        rng = np.random.default_rng(seed)
+        cov = rng.poisson(depth * offset, n).astype(float)
+        return pd.DataFrame({
+            "genome_id": gid,
+            "win_st": np.arange(n) * 100 + 1,
+            "win_end": np.arange(n) * 100 + 101,
+            "read_count_cov": cov,
+            "norm_raw_cov": cov / depth,
+            "otr_gc_corr_norm_cov": cov / depth,
+            "gc_corr_fact": np.full(n, offset),
+            "otr_gc_corr_fact": np.ones(n),
+            "is_redundant": np.full(n, redundant),
+        })
+
+    def test_an_all_repeat_sequence_gets_no_segments_and_no_call(self, tmp_path):
+        (tmp_path / "CNV_csv").mkdir()
+        out = run_HMM(self._frame("rep", depth=700.0, redundant=True), str(tmp_path))
+        assert out["prob_copy_number"].isna().all()
+        brk_files = list((tmp_path / "CNV_csv").glob("*rep_break_pts.csv"))
+        cnv_files = list((tmp_path / "CNV_csv").glob("*rep_CNV.csv"))
+        assert len(brk_files) == 1 and len(cnv_files) == 1
+        brk = pd.read_csv(brk_files[0])
+        assert list(brk.columns) == ["Startpos", "State", "Segment_Size"]
+        assert len(brk) == 0
+        # The no-call is an EMPTY cell in the table breseq reads, not a number.
+        cnv = pd.read_csv(cnv_files[0])
+        assert cnv["prob_copy_number"].isna().all()
+
+    def test_in_a_group_it_is_no_call_and_leaves_its_sibling_alone(self, tmp_path):
+        # The shape of the plasmid case: a healthy chromosome, and a member at ~7x
+        # whose every window is a repeat and whose offsets carry that 7x.
+        chrom = self._frame("chrom", n=400, depth=100.0, seed=1)
+        rep = self._frame("rep", n=200, depth=100.0, offset=7.0, redundant=True, seed=2)
+        together = run_HMM_group({"chrom": chrom, "rep": rep}, str(tmp_path / "g"), write=False)
+        alone = run_HMM_group({"chrom": chrom}, str(tmp_path / "a"), write=False)
+
+        assert together["rep"]["prob_copy_number"].isna().all()
+        assert not (together["rep"]["prob_copy_number"] == 0).any()
+        np.testing.assert_array_equal(together["chrom"]["prob_copy_number"].to_numpy(),
+                                      alone["chrom"]["prob_copy_number"].to_numpy())
+
+    def test_one_clean_window_is_enough_to_be_called(self, tmp_path):
+        # The special case is NO informative window. A sequence with even a few
+        # clean windows is decoded as before, from what they measure.
+        df = self._frame("mostly", n=200, depth=100.0, redundant=True)
+        df.loc[:9, "is_redundant"] = False
+        out = run_HMM(df, str(tmp_path), write=False)
+        assert out["prob_copy_number"].notna().all()
+
+
 class TestFlatTransitionFastPath:
     """The O(n_states) recursion must decode identically to the O(n_states**2) one.
 

@@ -4,6 +4,8 @@ import argparse
 import os
 from pathlib import Path
 
+import numpy as np
+
 from .core import (
     DEFAULT_CHANGE_RATE,
     relative_copy_numbers,
@@ -960,8 +962,12 @@ def main():
         for genome_id in member_ids:
             df_cnv = called[genome_id]
             if "prob_copy_number_pass1" in df_cnv.columns:
-                moved = int((df_cnv["prob_copy_number"].to_numpy()
-                             != df_cnv["prob_copy_number_pass1"].to_numpy()).sum())
+                # NaN-aware: a sequence with no window free of repeat coverage is
+                # no call in both passes (_hmm_emit_no_information), and NaN != NaN
+                # would report every one of its windows as having moved.
+                now = df_cnv["prob_copy_number"].to_numpy(dtype=float)
+                before = df_cnv["prob_copy_number_pass1"].to_numpy(dtype=float)
+                moved = int(((now != before) & ~(np.isnan(now) & np.isnan(before))).sum())
                 print(f"{smpl} ({genome_id}): {moved} window(s) changed copy-number "
                       f"call between the two passes.")
             emit_cnv_plot(df_cnv, genome_id, scale=scale)

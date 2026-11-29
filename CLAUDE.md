@@ -964,12 +964,20 @@ already, and this is where they would drift next.
   - `no_usable_coverage_reason` classifies it, and recognises exactly two conditions: **no windows**,
     and **no window with finite positive coverage**. It is reported in the JSON under
     `"No usable coverage reason"`.
-  - **"Every window is a repeat" is deliberately NOT one of them.** An all-repeat replicon has real
-    coverage and gets real calls: `otr_fit` and `run_HMM` already cope by widening the mask, and the
-    only stage that could not survive it — `fit_gc_bias` — now declines to an **identity curve**
-    (flat 1.0, so `apply_gc_correction` is an exact no-op). That matters past the corrected column:
-    `run_HMM` composes its emission offsets from `gc_corr_fact`, so a fabricated curve would reach
-    the copy-number model where no bias could be measured.
+  - **"Every window is a repeat" is deliberately NOT one of them**, so such a sequence still runs the
+    whole pipeline and writes its tables and plots: `otr_fit` widens its mask, and `fit_gc_bias`
+    declines to an **identity curve** (flat 1.0, so `apply_gc_correction` is an exact no-op). That
+    matters past the corrected column: `run_HMM` composes its emission offsets from `gc_corr_fact`,
+    so a fabricated curve would reach the copy-number model where no bias could be measured.
+  - **But it gets NO copy-number call.** Not one of its windows measures its own copy number (its
+    depth is the sum over every copy its reads match), so `run_HMM_group` takes it out of `live` and
+    `_hmm_emit_no_information` writes a header-only break-points file and an EMPTY
+    `prob_copy_number` (breseq reads both as no call, and writes no CN item). It used to be decoded,
+    and came out wrong either way: Fructilactobacillus YLN 2507's plasmid JCAOJA010000003 (all 384
+    windows `pct_redundant` 1.0, at 7.2× the chromosome) was one CN-0 segment beside its chromosome,
+    because its offsets carried the pooled ~6.9 normalisation while the anchor that rescales them is
+    a median over clean windows (none, so NaN), and CN 1 on its own. A sequence with even a few clean
+    windows is decoded as before. `TestNoInformativeWindow` (`tests/test_hmm.py`) pins all three.
   - **Only a windowless frame gets a special branch in `main()`.** An all-zero sequence travels the
     ordinary path end to end and reports more for it — the GC skew is a property of `ref_base` and is
     still measured, `otr_fit` declines, `run_HMM` calls CN 0. Divert it and you throw that away.
