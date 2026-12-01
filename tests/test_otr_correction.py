@@ -1269,7 +1269,7 @@ class TestRepeatWindowsAreNotDrawn:
         plot_copy(df, 0, 0, out)
         assert plt.get_fignums() == []
         assert os.path.exists(
-            os.path.join(out, "CNV_plt", "runa_copy_numbers.pdf"))
+            os.path.join(out, "CNV_plt", "run_a_copy_numbers.pdf"))
 
 
 class TestCopyNumberPlotAxes:

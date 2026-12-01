@@ -4598,12 +4598,10 @@ def _cnv_axis_limits(df_cnv, drawn, delta, scale=None):
 def plot_copy(df_cnv, pltstart, pltend, output, scale=None):
     
     genome_id = str(df_cnv["genome_id"].iloc[0])
-    # No separator, like every other writer in this file -- run_HMM names this
-    # same sequence's CSVs `<prefix><seq_id>_CNV.csv`, and seven other plot and
-    # JSON writers agree. An underscore here made the CN plot the one output
-    # whose stem did not match its own run's CSVs (`CNV_out_REL606_...pdf`
-    # beside `CNV_outREL606_CNV.csv`), which is also what made the plot land at a
-    # name no caller expected. The title below supplies its own separator.
+    # `<prefix>_<seq_id>`, WITH a separator, deliberately -- as plot_otr_corr()
+    # does. The CSVs, JSONs and the other plots stay `<prefix><seq_id>`, which
+    # breseq reads by name; these two PDFs are read by people, not breseq, so they
+    # carry the more legible stem.
     samplename = sample_prefix(output) + "_" + genome_id
     # samplename = sample.strip().split('.')[0]
     saveplt = str(output+"/CNV_plt/")
