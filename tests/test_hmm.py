@@ -1968,6 +1968,97 @@ class TestAutocorrelationWeighting:
             [(c, np.ones(c.size), np.ones(c.size, dtype=bool))], 35.0)
         assert vif == pytest.approx(1.0, abs=0.08)
 
+    @staticmethod
+    def _long_correlation(n, width, seed, depth=100.0, sd=0.2):
+        """Counts whose noise is correlated over `width` windows, as long reads give."""
+        rng = np.random.default_rng(seed)
+        z = rng.normal(0.0, 1.0, n + width)
+        field = np.convolve(z, np.ones(width) / np.sqrt(width), mode="valid")[:n] * sd
+        return rng.poisson(depth * np.exp(field)).astype(float)
+
+    def test_too_few_complete_blocks_is_measured_not_assumed_independent(self):
+        """Correlation too long for 30 complete blocks used to return exactly 1.0.
+
+        That is where the discount matters most: long reads, a residual coverage
+        trend, a short replicon. With 6,000 windows correlated over 200, blocks
+        of 5 * tau cannot number 30, and the inflation must still come out large.
+        """
+        from CNery.core import emission_autocorrelation_inflation
+        c = self._long_correlation(6000, 200, seed=5)
+        vif, block, tau = emission_autocorrelation_inflation(
+            [(c, np.ones(c.size), np.ones(c.size, dtype=bool))], 100.0)
+        assert tau > 50
+        assert c.size // (5 * tau) < 30          # the old estimator's bail-out
+        assert block < 5 * tau                   # a shorter block was used
+        assert vif > 20
+
+    def test_gaps_do_not_turn_the_discount_off(self):
+        """Censored windows scattered through every block left no complete block."""
+        from CNery.core import (_autocorr_gapped_ratio,
+                                emission_autocorrelation_inflation)
+        c = self._long_correlation(60000, 40, seed=6)
+        keep = np.ones(c.size, dtype=bool)
+        keep[::50] = False                       # one censored window in every 50
+        vif, block, _ = emission_autocorrelation_inflation(
+            [(c, np.ones(c.size), keep)], 100.0)
+        # What the same block length gives with nothing censored.
+        r = c / 100.0 - 1.0
+        whole, _ = _autocorr_gapped_ratio(
+            [r], [np.ones(c.size, dtype=bool)], block, float(np.var(r)))
+        assert vif > 10
+        assert vif == pytest.approx(whole, rel=0.3)
+
+    def test_a_short_replicon_is_measured_on_shorter_blocks(self):
+        from CNery.core import emission_autocorrelation_inflation
+        c = self._long_correlation(900, 30, seed=7)
+        vif, block, tau = emission_autocorrelation_inflation(
+            [(c, np.ones(c.size), np.ones(c.size, dtype=bool))], 100.0)
+        assert c.size // (5 * tau) < 30
+        assert c.size // block >= 30
+        assert vif > 3
+
+    def test_independent_windows_with_gaps_are_not_discounted(self):
+        """The gapped ratio must not invent an inflation: about 1.0 on iid counts."""
+        from CNery.core import _autocorr_gapped_ratio
+        rng = np.random.default_rng(8)
+        c = rng.poisson(35, 20000).astype(float)
+        keep = rng.random(c.size) > 0.2
+        r = np.where(keep, c / 35.0 - 1.0, 0.0)
+        ratio, n_blocks = _autocorr_gapped_ratio([r], [keep], 50, float(np.var(r[keep])))
+        assert n_blocks == 400
+        assert ratio == pytest.approx(1.0, abs=0.2)
+
+    def test_a_slow_trend_is_not_read_as_window_correlation(self):
+        """A smooth trend dominates block-mean variance but cannot mimic copy number.
+
+        Independent counts on a slow sinusoid: the trend makes tau long, so the
+        complete-block ratio cannot be taken. Without trend removal the fallback
+        reads a large inflation; with it, about 1.
+        """
+        from CNery.core import emission_autocorrelation_inflation
+        rng = np.random.default_rng(9)
+        n = 9000
+        trend = 1.0 + 0.15 * np.sin(2 * np.pi * np.arange(n) / 3000.0)
+        c = rng.poisson(400 * trend).astype(float)
+        series = [(c, np.ones(n), np.ones(n, dtype=bool))]
+        raw, _, tau = emission_autocorrelation_inflation(series, 400.0)
+        assert tau > 100 and raw > 20
+        detrended, _, tau2 = emission_autocorrelation_inflation(
+            series, 400.0, trend_span=200)
+        assert tau2 <= 2
+        assert detrended == pytest.approx(1.0, abs=0.3)
+
+    def test_trend_removal_keeps_read_scale_correlation(self):
+        """Lumpiness shorter than the span is what the discount is for; it must stay."""
+        from CNery.core import emission_autocorrelation_inflation
+        n = 6000
+        c = self._long_correlation(n, 30, seed=10)
+        trend = 1.0 + 0.3 * np.sin(2 * np.pi * np.arange(n) / 3000.0)
+        c = np.round(c * trend)
+        vif, _, _ = emission_autocorrelation_inflation(
+            [(c, np.ones(n), np.ones(n, dtype=bool))], 100.0, trend_span=200)
+        assert vif > 5
+
     def test_never_weaker_than_the_overlap_factor(self, tmp_path):
         """The discount is a MIN with step/window: disabling it can only add evidence."""
         df = self._frame(seed=2, sd=0.1)

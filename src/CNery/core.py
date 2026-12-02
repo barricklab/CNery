@@ -6234,7 +6234,77 @@ def group_read_count_scale(frames):
     return 0.0 if not np.isfinite(med) else float(med)
 
 
-def emission_autocorrelation_inflation(members, mu):
+#: Fewest blocks a batch-means variance ratio is taken over.
+AUTOCORR_MIN_BLOCKS = 30
+#: A block with gaps (censored windows) counts when at least this share is kept.
+AUTOCORR_MIN_BLOCK_KEPT = 0.5
+#: Span, in bases, of the running median taken out as a slow trend before the
+#: inflation is measured in the fallback path. Set on labelled runs: at
+#: 10 kb one false long-read gain came back, 20 kb and 50 kb gave the same calls.
+AUTOCORR_TREND_SPAN_BP = 20000
+
+
+def _autocorr_block_means(resid_all, keep_all, block):
+    """Means of the blocks in which EVERY window is kept, over all members."""
+    means = []
+    for r, k in zip(resid_all, keep_all):
+        nb = r.size // block
+        if nb < 1:
+            continue
+        R = r[:nb * block].reshape(nb, block)
+        K = k[:nb * block].reshape(nb, block)
+        full = K.all(axis=1)
+        means.append(R[full].mean(axis=1))
+    return np.concatenate(means) if means else np.zeros(0)
+
+
+def _autocorr_gapped_ratio(resid_all, keep_all, block, var1):
+    """Batch-means variance ratio over blocks that may have censored windows.
+
+    A block counts when at least AUTOCORR_MIN_BLOCK_KEPT of it is kept, and its
+    mean is over the kept windows. A mean of m independent windows has variance
+    var1 / m, so each block contributes m * (mean - grand mean)^2 / var1, which
+    for complete blocks is the same ratio emission_autocorrelation_inflation()
+    takes. Returns (ratio, number of blocks).
+    """
+    means, sizes = [], []
+    for r, k in zip(resid_all, keep_all):
+        nb = r.size // block
+        if nb < 1:
+            continue
+        R = r[:nb * block].reshape(nb, block)
+        K = k[:nb * block].reshape(nb, block)
+        m = K.sum(axis=1)
+        use = m >= AUTOCORR_MIN_BLOCK_KEPT * block
+        if not use.any():
+            continue
+        means.append((R[use] * K[use]).sum(axis=1) / m[use])
+        sizes.append(m[use].astype(float))
+    if not means:
+        return 1.0, 0
+    means = np.concatenate(means)
+    sizes = np.concatenate(sizes)
+    grand = float(np.average(means, weights=sizes))
+    return float(np.mean(sizes * (means - grand) ** 2) / var1), int(means.size)
+
+
+def _autocorr_detrend(resid, keep, span):
+    """`resid` minus its running median over `span` kept windows; 0 where not kept."""
+    resid = np.asarray(resid, dtype=float)
+    keep = np.asarray(keep, dtype=bool)
+    kept = resid[keep]
+    out = np.zeros_like(resid)
+    if kept.size < 3:
+        return out
+    span = int(min(span, kept.size // 3)) | 1
+    if span < 3:
+        out[keep] = kept - np.median(kept)
+        return out
+    out[keep] = kept - ndimage.median_filter(kept, size=span, mode="nearest")
+    return out
+
+
+def emission_autocorrelation_inflation(members, mu, trend_span=None):
     """How much the HMM's independent-window likelihood overstates the evidence.
 
     `members` is a list of (counts, offsets, keep) arrays over ALL windows of a
@@ -6263,6 +6333,12 @@ def emission_autocorrelation_inflation(members, mu):
     windows that are kept AND inside _censor_bounds()'s [0.5, 1.5] x mode band,
     so a deletion or an amplification -- which is copy number, not noise --
     cannot inflate its own discount.
+
+    When 30 complete blocks of that length do not exist, the inflation is
+    measured another way rather than reported as 1.0: with a slow trend removed
+    (a running median over `trend_span` windows; None skips this), on blocks
+    that may have gaps, halved until there are 30. See the comments at that
+    branch. A run that could already be measured is measured exactly as before.
     """
     resid_all, keep_all = [], []
     for counts, offsets, keep in members:
@@ -6299,20 +6375,47 @@ def emission_autocorrelation_inflation(members, mu):
     tau = int(_otr_autocorr_length(centred))
     block = max(2, OTR_BLOCK_AUTOCORR_MULTIPLE * tau)
 
-    means = []
-    for r, k in zip(resid_all, keep_all):
-        nb = r.size // block
-        if nb < 1:
-            continue
-        R = r[:nb * block].reshape(nb, block)
-        K = k[:nb * block].reshape(nb, block)
-        full = K.all(axis=1)
-        means.append(R[full].mean(axis=1))
-    means = np.concatenate(means) if means else np.zeros(0)
-    if means.size < 30:
-        return 1.0, block, tau
-    vif = float(np.var(means) / (var1 / block))
-    if not np.isfinite(vif):
+    means = _autocorr_block_means(resid_all, keep_all, block)
+    if means.size >= AUTOCORR_MIN_BLOCKS:
+        vif = float(np.var(means) / (var1 / block))
+        if not np.isfinite(vif):
+            return 1.0, block, tau
+        return max(1.0, vif), block, tau
+
+    # Too few complete blocks to take the ratio at this length. That happens
+    # where the correlation is LONGEST -- long reads, a residual coverage trend,
+    # a short replicon -- so answering "1.0, independent" here turned the
+    # correction off exactly where it mattered most.
+    #
+    # But the ratio cannot simply be taken on fewer or shorter blocks. A long
+    # tau is as often a slow TREND as it is read-scale lumpiness, and the two
+    # are not the same hazard: a smooth trend of a few percent can never look
+    # like a copy-number change, yet it dominates the variance of block means.
+    # Measured on ltee_ara_p5_75k_exp (tau 147 windows = 73 kb) that ratio is 82,
+    # and at 1/82 a fully covered 13-kb stretch between two deletions was
+    # absorbed into them. So the trend is taken out first -- a running median
+    # over `trend_span` kept windows -- and tau, the block and the ratio are all
+    # measured on what is left: 1.8 on that sample, 10-30 on long reads.
+    if trend_span is not None:
+        resid_all = [_autocorr_detrend(r, k, trend_span)
+                     for r, k in zip(resid_all, keep_all)]
+        pooled = np.concatenate(resid_all)
+        var1 = float(np.var(pooled[good]))
+        if not np.isfinite(var1) or var1 <= 0:
+            return 1.0, 1, 1
+        tau = int(_otr_autocorr_length(resid_all[longest]))
+        block = max(2, OTR_BLOCK_AUTOCORR_MULTIPLE * tau)
+
+    # Blocks may have gaps, and when the sequence cannot supply enough blocks the
+    # block is halved. The ratio rises with block length until the block outgrows
+    # the correlation, so a shorter block UNDERSTATES the inflation; it never
+    # invents one.
+    while True:
+        vif, n_blocks = _autocorr_gapped_ratio(resid_all, keep_all, block, var1)
+        if n_blocks >= AUTOCORR_MIN_BLOCKS or block <= 2:
+            break
+        block = max(2, block // 2)
+    if n_blocks < AUTOCORR_MIN_BLOCKS or not np.isfinite(vif):
         return 1.0, block, tau
     return max(1.0, vif), block, tau
 
@@ -6515,7 +6618,8 @@ def run_HMM_group(frames, output,
                 keep &= ~prep["new_exp"]["is_cn_variant"].to_numpy(dtype=bool)
             ac_series.append((prep["counts_all"], prep["offsets_all"], keep))
         autocorr_vif, ac_block, ac_tau = emission_autocorrelation_inflation(
-            ac_series, mu)
+            ac_series, mu,
+            trend_span=max(3, int(round(AUTOCORR_TREND_SPAN_BP / step_bp))))
         emission_weight = min(emission_weight, 1.0 / autocorr_vif)
         if write:
             print(f"{group_label}: window autocorrelation inflates per-window "

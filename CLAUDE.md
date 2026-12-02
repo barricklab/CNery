@@ -613,6 +613,28 @@ overlapping windows create by construction, and at `-w 100 -s 100` it is 1.
   windowing exactly one segment moves — `m3_32k`'s 19.5-kb CN-4 block inside the
   citT CN-3 amplification merges into CN-3 (21 → 20 segments).
 
+- **When the inflation cannot be measured that way, it is measured another way, never
+  reported as 1.0.** Thirty complete blocks of 5·τ do not exist where τ is longest: long reads
+  (τ 60-320 windows), a chromosome with a residual coverage trend, a short second replicon.
+  Returning 1.0 there turned the discount off where it mattered most, and every false long-read
+  gain traced to it sat on a sequence logged at `1.00x`. The fallback:
+  - **Removes a slow trend first** (`_autocorr_detrend`, a running median over
+    `AUTOCORR_TREND_SPAN_BP` = 20 kb of kept windows), then measures τ, the block and the ratio
+    on what is left. Without this the ratio is dominated by the trend: `ltee_ara_p5_75k_exp`
+    (τ 147 windows) read 82, and at 1/82 a fully covered 13-kb stretch between two deletions was
+    absorbed into them. A smooth trend of a few percent cannot look like a copy-number change;
+    read-scale lumpiness can. With the trend out that sample reads 1.8 and its golden is unchanged.
+  - **Counts blocks with gaps** (`_autocorr_gapped_ratio`, at least half kept), and halves the
+    block until there are 30. A shorter block understates the inflation; it never invents one.
+  - **The span is a choice, set on labelled runs:** at 10 kb one false long-read gain came back;
+    20 kb and 50 kb gave the same calls. Long-read inflation rises with the span (15-25 at 20 kb,
+    30-60 at 50 kb) because long-read depth is correlated at every scale.
+  - **A run that could already be measured is measured exactly as before.** So long-read runs
+    with enough complete blocks keep their 44-212, while fallback runs get 15-30. That
+    inconsistency is known. Also known: on synthetic counts the complete-block ratio reads about
+    half the true value (12-14 against 27), because a block holding any out-of-band window is
+    dropped and those are the blocks with extreme means.
+
 #### Why re-running the gate on censored data is safe HERE
 
 CLAUDE.md used to record that an iterative fit–censor–refit loop took the OTR
