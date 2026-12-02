@@ -635,6 +635,26 @@ overlapping windows create by construction, and at `-w 100 -s 100` it is 1.
     half the true value (12-14 against 27), because a block holding any out-of-band window is
     dropped and those are the blocks with extreme means.
 
+#### Spread about the GC curve is not the same at every GC
+
+The emission model has one dispersion for every window. Measured, the spread of
+`counts / (mu · offset)` grows away from the genome's GC: 0.15 over the bulk of a 62%-GC genome
+against 0.5-0.65 above 69% GC, and 0.12 against 0.20-0.24 above 49% GC on a 44%-GC one. Each
+had a short CN = 2 call out there at ordinary raw depth. `gc_corr_tau` does not cover this: it is
+the sd of the fitted mean, which is tight, not of the windows about it.
+
+- **`gc_excess_spread` measures the excess and adds it to the window's offset uncertainty**
+  (`sqrt(gc_corr_tau² + excess²)`, the same term `log_emission_with_offsets` already takes). In
+  neighbourhoods of nearest windows by GC rank it takes the second moment about 1 robustly,
+  (half the 16-84% range)² + (median − 1)², so a bias of the curve counts as well as scatter.
+- **The genome-wide level is the 0.9 quantile of the local values** (`GC_SPREAD_LEVEL_QUANTILE`),
+  so at most a tenth of windows are touched. At the median, the estimate's own noise gave half
+  of every genome a small excess.
+- **An event cannot hide itself unless it fills a sixth of a neighbourhood**, and pass 2 leaves
+  out windows called CN ≠ 1. A control with ten gains at 2-3× raw depth kept all ten.
+- **Measured effect:** both Illumina gains above are gone; no golden in this suite or in
+  breseq's short suite moved because of it.
+
 #### Why re-running the gate on censored data is safe HERE
 
 CLAUDE.md used to record that an iterative fit–censor–refit loop took the OTR

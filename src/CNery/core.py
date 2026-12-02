@@ -6288,6 +6288,79 @@ def _autocorr_gapped_ratio(resid_all, keep_all, block, var1):
     return float(np.mean(sizes * (means - grand) ** 2) / var1), int(means.size)
 
 
+#: Windows in a GC neighbourhood when measuring spread about the GC curve.
+GC_SPREAD_MIN_NEIGHBOURS = 200
+GC_SPREAD_NEIGHBOUR_FRACTION = 0.01
+#: The genome-wide level the local spread is compared with: this quantile of the
+#: local values, so at most the remaining share of windows is touched. At 0.5 the
+#: estimate's own noise gave half of every genome a small excess.
+GC_SPREAD_LEVEL_QUANTILE = 0.9
+
+
+def gc_excess_spread(members, mu, quantile=GC_SPREAD_LEVEL_QUANTILE):
+    """Relative sd of corrected depth, by GC, in excess of the genome-wide level.
+
+    `members` is a list of (gc, counts, offsets, keep) over ALL windows of each
+    sequence. Returns one array per member (None when it has no GC column):
+    the extra relative sd to add to that window's offset uncertainty.
+
+    The emission model has ONE dispersion for every window. Measured, the spread
+    of counts / (mu * offset) is not constant in GC: on one 62%-GC genome it is
+    0.15 across the bulk and 0.5-0.65 above 69% GC, and on a 44%-GC genome 0.12
+    against 0.20-0.24 above 49%. A short run of windows out there then scores as
+    a copy-number change though it is ordinary for its composition. The curve's
+    own uncertainty (gc_corr_tau) does not see this: it is the sd of the fitted
+    MEAN, which is tight, not of the windows about it.
+
+    Windows are pooled over the group and sorted by GC. In a neighbourhood of
+    nearest neighbours by GC rank the second moment about 1 is taken robustly --
+    (half the 16-84% range)^2 + (median - 1)^2 -- so that a bias of the curve
+    counts as well as scatter, and so that a real amplification must fill a
+    sixth of a neighbourhood before it moves either term. The genome-wide level
+    is the `quantile` of those local values over windows, and the excess is what
+    is above it, so at most 1 - quantile of windows are touched at all.
+    """
+    gcs, ratios = [], []
+    for i, (gc, counts, offsets, keep) in enumerate(members):
+        if gc is None:
+            continue
+        counts = np.asarray(counts, dtype=float)
+        offsets = np.asarray(offsets, dtype=float)
+        keep = np.asarray(keep, dtype=bool) & np.isfinite(gc) & (offsets > 0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ratio = counts / (offsets * float(mu))
+        gcs.append(gc[keep])
+        ratios.append(ratio[keep])
+    out = [None if m[0] is None else np.zeros(len(m[0]), dtype=float) for m in members]
+    if not gcs or mu <= 0:
+        return out
+    gc_all = np.concatenate(gcs)
+    ratio_all = np.concatenate(ratios)
+    n = gc_all.size
+    k = int(max(GC_SPREAD_MIN_NEIGHBOURS, GC_SPREAD_NEIGHBOUR_FRACTION * n))
+    if n < 3 * k:
+        return out
+    order = np.argsort(gc_all, kind="stable")
+    gc_sorted = gc_all[order]
+    ratio_sorted = ratio_all[order]
+    stride = max(1, k // 4)
+    centres = np.arange(0, n, stride)
+    moment = np.empty(centres.size)
+    for j, c in enumerate(centres):
+        lo = max(0, min(c - k // 2, n - k))
+        q16, q50, q84 = np.quantile(ratio_sorted[lo:lo + k], [0.16, 0.5, 0.84])
+        moment[j] = ((q84 - q16) / 2.0) ** 2 + (q50 - 1.0) ** 2
+    level = float(np.quantile(moment, quantile))
+    excess = np.sqrt(np.clip(moment - level, 0.0, None))
+    grid = gc_sorted[centres]
+    for i, m in enumerate(members):
+        if m[0] is None:
+            continue
+        gc = np.asarray(m[0], dtype=float)
+        out[i] = np.where(np.isfinite(gc), np.interp(gc, grid, excess), 0.0)
+    return out
+
+
 def _autocorr_detrend(resid, keep, span):
     """`resid` minus its running median over `span` kept windows; 0 where not kept."""
     resid = np.asarray(resid, dtype=float)
@@ -6626,9 +6699,24 @@ def run_HMM_group(frames, output,
                   f"evidence {autocorr_vif:.2f}x (tau {ac_tau}, block {ac_block} "
                   f"windows); emissions weighted {emission_weight:.3f}.")
 
-    for gid in live:
-        preps[gid]["window_tau"] = offset_tau(
-            preps[gid]["new_exp"], bias=bias)[preps[gid]["called"]]
+    gc_excess = gc_excess_spread(
+        [(preps[gid]["new_exp"]["gc_percent"].to_numpy(dtype=float)
+          if "gc_percent" in preps[gid]["new_exp"].columns else None,
+          preps[gid]["counts_all"], preps[gid]["offsets_all"],
+          preps[gid]["not_redundant"]
+          & (~preps[gid]["new_exp"]["is_cn_variant"].to_numpy(dtype=bool)
+             if "is_cn_variant" in preps[gid]["new_exp"].columns else True))
+         for gid in live], mu)
+    for gid, extra in zip(live, gc_excess):
+        tau_w = offset_tau(preps[gid]["new_exp"], bias=bias)
+        if extra is not None:
+            tau_w = np.sqrt(tau_w ** 2 + extra ** 2)
+        preps[gid]["window_tau"] = tau_w[preps[gid]["called"]]
+    if write and any(e is not None and e.size and e.max() > 0 for e in gc_excess):
+        worst = max(float(e.max()) for e in gc_excess if e is not None and e.size)
+        share = float(np.mean(np.concatenate([e for e in gc_excess if e is not None]) > 0))
+        print(f"{group_label}: spread about the GC curve exceeds the genome-wide "
+              f"level at {100 * share:.1f}% of windows (largest excess relative sd {worst:.2f}).")
 
     # ---- The grid, and (in polymorphism mode) the refinement loop -----------
     # Nothing above this point depends on the grid: the censored negative

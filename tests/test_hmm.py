@@ -2065,3 +2065,60 @@ class TestAutocorrelationWeighting:
         a = self._calls(df, tmp_path, True)
         b = self._calls(df, tmp_path, False)
         assert (a != 1).sum() <= (b != 1).sum()
+
+
+class TestGcExcessSpread:
+    """Windows far from the genome's GC scatter more than the one dispersion allows.
+
+    Measured on two Illumina runs: spread of corrected depth 0.15 over the bulk
+    against 0.5-0.65 above 69% GC on one, 0.12 against 0.20-0.24 on the other,
+    each with a short CN = 2 call out there at ordinary raw depth.
+    """
+
+    @staticmethod
+    def _counts(n=30000, depth=100.0, tail_sd=0.0, seed=0):
+        rng = np.random.default_rng(seed)
+        gc = np.clip(rng.normal(0.5, 0.04, n), 0.3, 0.7)
+        sd = np.where(gc > 0.57, tail_sd, 0.0)
+        lam = depth * np.exp(rng.normal(0.0, 1.0, n) * sd)
+        return gc, rng.poisson(lam).astype(float)
+
+    def test_even_spread_adds_almost_nothing(self):
+        from CNery.core import gc_excess_spread
+        gc, c = self._counts()
+        (extra,) = gc_excess_spread(
+            [(gc, c, np.ones(c.size), np.ones(c.size, dtype=bool))], 100.0)
+        assert (extra > 0).mean() <= 0.2       # 10% by construction, plus interpolation
+        assert extra.max() < 0.06
+
+    def test_a_noisy_gc_tail_is_measured(self):
+        from CNery.core import gc_excess_spread
+        gc, c = self._counts(tail_sd=0.4, seed=1)
+        (extra,) = gc_excess_spread(
+            [(gc, c, np.ones(c.size), np.ones(c.size, dtype=bool))], 100.0)
+        assert np.median(extra[gc > 0.6]) == pytest.approx(0.4, abs=0.1)
+        assert np.median(extra[np.abs(gc - 0.5) < 0.03]) == 0.0
+
+    def test_a_small_amplification_does_not_hide_itself(self):
+        """An event filling under a sixth of a GC neighbourhood moves neither quantile."""
+        from CNery.core import gc_excess_spread
+        gc, c = self._counts(seed=2)
+        tail = np.where(gc > 0.6)[0]
+        c[tail[:20]] *= 3.0
+        (extra,) = gc_excess_spread(
+            [(gc, c, np.ones(c.size), np.ones(c.size, dtype=bool))], 100.0)
+        assert extra[tail[:20]].max() < 0.06
+
+    def test_too_few_windows_adds_nothing(self):
+        from CNery.core import gc_excess_spread
+        gc, c = self._counts(n=400, tail_sd=0.4, seed=3)
+        (extra,) = gc_excess_spread(
+            [(gc, c, np.ones(c.size), np.ones(c.size, dtype=bool))], 100.0)
+        assert not extra.any()
+
+    def test_no_gc_column_is_left_alone(self):
+        from CNery.core import gc_excess_spread
+        _, c = self._counts(n=1000)
+        assert gc_excess_spread(
+            [(None, c, np.ones(c.size), np.ones(c.size, dtype=bool))], 100.0) == [None]
+
